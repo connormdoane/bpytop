@@ -132,6 +132,11 @@ proc_per_core=$proc_per_core
 #* Show process memory as bytes instead of percent
 proc_mem_bytes=$proc_mem_bytes
 
+#* Optional filter for shown processes, comma separated list of search terms.
+#* Prefix a term with "!" to exclude processes matching that term.
+#* Example: proc_filter="python, !bpytop" shows python processes but excludes bpytop.
+proc_filter="$proc_filter"
+
 #* Sets the CPU stat shown in upper half of the CPU graph, "total" is always available, see:
 #* https://psutil.readthedocs.io/en/latest/#psutil.cpu_times for attributes available on specific platforms.
 #* Select from a list of detected attributes from the options menu
@@ -429,7 +434,7 @@ def strtobool(val: str) -> bool:
 class Config:
 	'''Holds all config variables and functions for loading from and saving to disk'''
 	keys: List[str] = ["color_theme", "update_ms", "proc_sorting", "proc_reversed", "proc_tree", "check_temp", "draw_clock", "background_update", "custom_cpu_name",
-						"proc_colors", "proc_gradient", "proc_per_core", "proc_mem_bytes", "disks_filter", "update_check", "log_level", "mem_graphs", "show_swap",
+						"proc_colors", "proc_gradient", "proc_per_core", "proc_mem_bytes", "disks_filter", "proc_filter", "update_check", "log_level", "mem_graphs", "show_swap",
 						"swap_disk", "show_disks", "use_fstab", "net_download", "net_upload", "net_auto", "net_color_fixed", "show_init", "theme_background",
 						"net_sync", "show_battery", "tree_depth", "cpu_sensor", "show_coretemp", "proc_update_mult", "shown_boxes", "net_iface", "only_physical",
 						"truecolor", "io_mode", "io_graph_combined", "io_graph_speeds", "show_io_stat", "cpu_graph_upper", "cpu_graph_lower", "cpu_invert_lower",
@@ -463,6 +468,7 @@ class Config:
 	background_update: bool = True
 	custom_cpu_name: str = ""
 	disks_filter: str = ""
+	proc_filter: str = ""
 	update_check: bool = True
 	mem_graphs: bool = True
 	show_swap: bool = True
@@ -3709,11 +3715,19 @@ class ProcCollector(Collector):
 		reverse: bool = not CONFIG.proc_reversed
 		proc_per_cpu: bool = CONFIG.proc_per_core
 		search: List[str] = []
+		exclude: List[str] = []
 		if cls.search_filter:
-			if cls.case_sensitive:
-				search = [i.strip() for i in cls.search_filter.split(",")]
-			else:
-				search = [i.strip() for i in cls.search_filter.lower().split(",")]
+			for term in cls.search_filter.split(","):
+				term = term.strip()
+				if not term:
+					continue
+				if not cls.case_sensitive:
+					term = term.lower()
+				if term.startswith("!"):
+					if len(term) > 1:
+						exclude.append(term[1:])
+				else:
+					search.append(term)
 		err: float = 0.0
 		n: int = 0
 
@@ -3723,7 +3737,7 @@ class ProcCollector(Collector):
 		sort_cmd = cls.sort_expr[sorting]
 
 		if CONFIG.proc_tree:
-			cls._tree(sort_cmd=sort_cmd, reverse=reverse, proc_per_cpu=proc_per_cpu, search=search)
+			cls._tree(sort_cmd=sort_cmd, reverse=reverse, proc_per_cpu=proc_per_cpu, search=search, exclude=exclude)
 		else:
 			for p in sorted(psutil.process_iter(cls.p_values + (["memory_info"] if CONFIG.proc_mem_bytes else []), err), key=lambda p: eval(sort_cmd), reverse=reverse):
 				if cls.collect_interrupt or cls.proc_interrupt:
@@ -3736,18 +3750,36 @@ class ProcCollector(Collector):
 					p.info["username"] = ""
 				if p.info["num_threads"] == err:
 					p.info["num_threads"] = 0
-				if search:
+				if search or exclude:
 					if cls.detailed and p.info["pid"] == cls.detailed_pid:
 						cls.det_cpu = p.info["cpu_percent"]
+					values = []
 					for value in [ p.info["name"], " ".join(p.info["cmdline"]), str(p.info["pid"]), p.info["username"] ]:
 						if not cls.case_sensitive:
 							value = value.lower()
-						for s in search:
-							if s in value:
+						values.append(value)
+					if search:
+						found_include = False
+						for value in values:
+							for s in search:
+								if s in value:
+									found_include = True
+									break
+							if found_include:
 								break
-						else: continue
-						break
-					else: continue
+						if not found_include:
+							continue
+					if exclude:
+						found_exclude = False
+						for value in values:
+							for e in exclude:
+								if e in value:
+									found_exclude = True
+									break
+							if found_exclude:
+								break
+						if found_exclude:
+							continue
 
 				cpu = p.info["cpu_percent"] if proc_per_cpu else round(p.info["cpu_percent"] / THREADS, 2)
 				mem = p.info["memory_percent"]
@@ -3855,7 +3887,7 @@ class ProcCollector(Collector):
 				if len(cls.details_mem) > ProcBox.width: del cls.details_mem[0]
 
 	@classmethod
-	def _tree(cls, sort_cmd, reverse: bool, proc_per_cpu: bool, search: List[str]):
+	def _tree(cls, sort_cmd, reverse: bool, proc_per_cpu: bool, search: List[str], exclude: List[str]):
 		'''List all processes in a tree view with pid, name, threads, username, memory percent and cpu percent'''
 		out: Dict = {}
 		err: float = 0.0
@@ -3877,7 +3909,7 @@ class ProcCollector(Collector):
 			tree[0].remove(0)
 
 		def create_tree(pid: int, tree: defaultdict, indent: str = "", inindent: str = " ", found: bool = False, depth: int = 0, collapse_to: Union[None, int] = None):
-			nonlocal infolist, proc_per_cpu, search, out, det_cpu
+			nonlocal infolist, proc_per_cpu, search, exclude, out, det_cpu
 			name: str; threads: int; username: str; mem: float; cpu: float; collapse: bool = False
 			cont: bool = True
 			getinfo: Dict = {}
@@ -3892,21 +3924,34 @@ class ProcCollector(Collector):
 			if pid in infolist:
 				getinfo = infolist[pid]
 
-			if search and not found:
+			if (search or exclude) and not found:
 				if cls.detailed and pid == cls.detailed_pid:
 					det_cpu = getinfo["cpu_percent"]
 				if "username" in getinfo and isinstance(getinfo["username"], float): getinfo["username"] = ""
 				if "cmdline" in getinfo and isinstance(getinfo["cmdline"], float): getinfo["cmdline"] = ""
+				values = []
 				for value in [ name, str(pid), getinfo.get("username", ""), " ".join(getinfo.get("cmdline", "")) ]:
 					if not cls.case_sensitive:
 						value = value.lower()
-					for s in search:
-						if s in value:
-							found = True
+					values.append(value)
+				if search:
+					for value in values:
+						for s in search:
+							if s in value:
+								found = True
+								break
+						if found:
 							break
-					else: continue
-					break
-				else: cont = False
+					if not found:
+						cont = False
+				if exclude and cont:
+					for value in values:
+						for e in exclude:
+							if e in value:
+								cont = False
+								break
+						if not cont:
+							break
 			if cont:
 				if getinfo:
 					if getinfo["num_threads"] == err: threads = 0
@@ -4156,8 +4201,8 @@ class Menu:
 			"(z)" : "Toggle totals reset for current network device",
 			"(a)" : "Toggle auto scaling for the network graphs.",
 			"(y)" : "Toggle synced scaling mode for network graphs.",
-			"(f, /)" : "Input a NON case-sensitive process filter.",
-			"(shift+f)" : "Input a case-sensitive process filter.",
+			"(f, /)" : "Input a NON case-sensitive process filter. Prefix with ! to exclude.",
+			"(shift+f)" : "Input a case-sensitive process filter. Prefix with ! to exclude.",
 			"(c)" : "Toggle per-core cpu usage of processes.",
 			"(r)" : "Reverse sorting order in processes box.",
 			"(e)" : "Toggle processes tree view.",
@@ -4631,6 +4676,15 @@ class Menu:
 					'Show memory as bytes in process list.',
 					' ',
 					'True or False.'],
+				"proc_filter" : [
+					'Default process filter.',
+					'',
+					'Comma separated list of search terms.',
+					'Prefix a term with "!" to exclude',
+					'processes matching that term.',
+					'',
+					'Example: "python, !bpytop"',
+					'Shows python processes but hides bpytop.'],
 			}
 		}
 
@@ -5620,6 +5674,10 @@ def main():
 		Init.fail(e)
 	else:
 		Init.success()
+
+	#? Initialize process filter from config
+	if CONFIG.proc_filter:
+		ProcCollector.search_filter = CONFIG.proc_filter
 
 	#? Start a separate thread for data collection and drawing
 	if CONFIG.show_init:
